@@ -13,6 +13,9 @@ from services.session import SessionRegistry
 from repositories.user_summary import UserSummary
 
 
+AUTHORIZATION_GRANTED_ACTION = "authorization_granted"
+
+
 class Permission(str, Enum):
     VIEW_OWN_PROFILE = "view_own_profile"
     MANAGE_USERS = "manage_users"
@@ -23,6 +26,7 @@ class Permission(str, Enum):
     VIEW_AUDIT_METADATA = "view_audit_metadata"
     MANAGE_PATIENT_DEMOGRAPHICS = "manage_patient_demographics"
     MANAGE_APPOINTMENTS = "manage_appointments"
+    MANAGE_CARE_ASSIGNMENTS = "manage_care_assignments"
     VIEW_OWN_SCHEDULE = "view_own_schedule"
     MANAGE_EMERGENCY_INTAKE = "manage_emergency_intake"
     VIEW_CLINICAL_CONTENT = "view_clinical_content"
@@ -55,6 +59,7 @@ _ROLE_PERMISSIONS: dict[UserRole, frozenset[Permission]] = {
             Permission.MANAGE_PATIENT_DEMOGRAPHICS,
             Permission.CREATE_PATIENT,
             Permission.MANAGE_APPOINTMENTS,
+            Permission.MANAGE_CARE_ASSIGNMENTS,
             Permission.MANAGE_EMERGENCY_INTAKE,
         }
     ),
@@ -117,7 +122,7 @@ class AuthorizationService:
             else:
                 self._record_event(
                     principal.user_id,
-                    "authorization_granted",
+                    AUTHORIZATION_GRANTED_ACTION,
                     "permission",
                     permission.value,
                 )
@@ -209,7 +214,7 @@ class AuthorizationService:
                     self.authorization_repository.has_emergency_case_relationship(
                         doctor_id,
                         emergency_case_id,
-                        write=write,
+                        write=write or clinical,
                     )
                 )
             else:

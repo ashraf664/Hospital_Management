@@ -279,7 +279,7 @@ class DatabaseFoundationIntegrationTests(unittest.TestCase):
         self.database_path = Path(self.temporary_directory.name) / "hms_test.db"
         self.initializer = DatabaseInitializer(self.database_path)
         self.connection_manager = ConnectionManager(self.database_path)
-        self.assertEqual(self.initializer.initialize(), 7)
+        self.assertEqual(self.initializer.initialize(), 9)
         self.connection = self.connection_manager.connect()
         self.addCleanup(self.temporary_directory.cleanup)
         self.addCleanup(self.connection.close)
@@ -427,7 +427,7 @@ class DatabaseFoundationIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(
             self.connection.execute("PRAGMA user_version").fetchone()[0],
-            7,
+            9,
         )
 
     def test_schema_has_no_duplicate_table_index_or_trigger_definitions(self) -> None:
@@ -510,7 +510,7 @@ class DatabaseFoundationIntegrationTests(unittest.TestCase):
             root = Path(temporary_directory)
             fresh_path = root / "fresh.db"
             legacy_path = root / "legacy.db"
-            self.assertEqual(DatabaseInitializer(fresh_path).initialize(), 7)
+            self.assertEqual(DatabaseInitializer(fresh_path).initialize(), 9)
             self.create_v1_database(legacy_path)
             migration_directory = (
                 Path(__file__).resolve().parents[2] / "database" / "migrations"
@@ -520,7 +520,7 @@ class DatabaseFoundationIntegrationTests(unittest.TestCase):
                     legacy_path,
                     migrations_dir=migration_directory,
                 ).initialize(),
-                7,
+                9,
             )
 
             with (
@@ -529,12 +529,32 @@ class DatabaseFoundationIntegrationTests(unittest.TestCase):
             ):
                 fresh_schema = schema_snapshot(fresh_connection)
                 migrated_schema = schema_snapshot(migrated_connection)
+                fresh_emergency_schema = fresh_schema["tables"].pop(
+                    "emergency_cases"
+                )
+                migrated_schema["tables"].pop("emergency_cases")
                 self.assertEqual(fresh_schema, migrated_schema)
                 self.assertEqual(
-                    set(fresh_schema["tables"]),
+                    set(fresh_schema["tables"]) | {"emergency_cases"},
                     EXPECTED_TABLES,
                 )
-                emergency_table_sql = fresh_schema["tables"]["emergency_cases"][0]
+                emergency_table_sql = fresh_emergency_schema[0]
+                self.assertIn(
+                    "emergency_cases_status_value_insert_guard",
+                    fresh_schema["triggers"],
+                )
+                self.assertIn(
+                    "emergency_cases_status_value_insert_guard",
+                    migrated_schema["triggers"],
+                )
+                self.assertIn(
+                    "emergency_cases_status_value_update_guard",
+                    fresh_schema["triggers"],
+                )
+                self.assertIn(
+                    "emergency_cases_status_value_update_guard",
+                    migrated_schema["triggers"],
+                )
                 self.assertIn(
                     "IDENT:julianday SYNTAX:( IDENT:created_at",
                     emergency_table_sql,
@@ -601,7 +621,7 @@ class DatabaseFoundationIntegrationTests(unittest.TestCase):
                 )
                 doctor_id = int(doctor_cursor.lastrowid)
 
-            self.assertEqual(DatabaseInitializer(database_path).initialize(), 7)
+            self.assertEqual(DatabaseInitializer(database_path).initialize(), 9)
 
             with ConnectionManager(database_path).connection() as connection:
                 doctor = connection.execute(
@@ -617,7 +637,7 @@ class DatabaseFoundationIntegrationTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     connection.execute("PRAGMA user_version").fetchone()[0],
-                    7,
+                    9,
                 )
                 with self.assertRaises(sqlite3.IntegrityError):
                     connection.execute(
@@ -765,11 +785,11 @@ class DatabaseFoundationIntegrationTests(unittest.TestCase):
                     executor.map(initialize_after_barrier, initializers)
                 )
 
-            self.assertEqual(results, [7, 7])
+            self.assertEqual(results, [9, 9])
             with ConnectionManager(database_path).connection() as connection:
                 self.assertEqual(
                     connection.execute("PRAGMA user_version").fetchone()[0],
-                    7,
+                    9,
                 )
                 migration_objects = connection.execute(
                     """
@@ -939,13 +959,13 @@ class DatabaseFoundationIntegrationTests(unittest.TestCase):
                     ).fetchone()
                 )
 
-            self.assertEqual(initializer.initialize(), 7)
-            self.assertEqual(initializer.initialize(), 7)
+            self.assertEqual(initializer.initialize(), 9)
+            self.assertEqual(initializer.initialize(), 9)
 
             with ConnectionManager(database_path).connection() as connection:
                 self.assertEqual(
                     connection.execute("PRAGMA user_version").fetchone()[0],
-                    7,
+                    9,
                 )
                 trigger_names = {
                     row["name"]
@@ -1039,6 +1059,50 @@ class DatabaseFoundationIntegrationTests(unittest.TestCase):
             self.connection.execute("PRAGMA foreign_keys").fetchone()[0],
             1,
         )
+        self.assertEqual(
+            self.connection.execute("PRAGMA busy_timeout").fetchone()[0],
+            5000,
+        )
+
+    def test_file_database_uses_wal_with_full_durability(self) -> None:
+        self.assertEqual(
+            self.connection.execute("PRAGMA journal_mode").fetchone()[0],
+            "wal",
+        )
+        self.assertEqual(
+            self.connection.execute("PRAGMA synchronous").fetchone()[0],
+            2,
+        )
+        self.assertEqual(
+            self.connection.execute("PRAGMA foreign_keys").fetchone()[0],
+            1,
+        )
+
+    def test_in_memory_database_skips_wal_and_remains_usable(self) -> None:
+        with ConnectionManager(":memory:").connection() as connection:
+            self.assertEqual(
+                connection.execute("PRAGMA journal_mode").fetchone()[0],
+                "memory",
+            )
+            self.assertEqual(
+                connection.execute("PRAGMA synchronous").fetchone()[0],
+                2,
+            )
+            self.assertEqual(
+                connection.execute("PRAGMA foreign_keys").fetchone()[0],
+                1,
+            )
+            connection.execute("CREATE TABLE memory_test (value TEXT)")
+            connection.execute(
+                "INSERT INTO memory_test (value) VALUES (?)",
+                ("usable",),
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT value FROM memory_test"
+                ).fetchone()[0],
+                "usable",
+            )
 
     def test_foreign_keys_and_role_relationship_are_enforced(self) -> None:
         foreign_keys = self.connection.execute(

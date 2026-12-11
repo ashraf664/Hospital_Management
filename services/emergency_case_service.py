@@ -16,7 +16,13 @@ from models import (
 )
 from repositories.audit_log_repository import AuditLogRepository
 from repositories.doctor_repository import DoctorRepository
-from repositories.emergency_case_repository import EmergencyCaseRepository
+from repositories.emergency_case_repository import (
+    EmergencyCaseRepository,
+    EmergencyClosureVersion,
+    EmergencyOutcomeVersion,
+    EmergencyStatusHistory,
+    EmergencyTriageHistory,
+)
 from repositories.exceptions import PersistenceConflictError
 from repositories.page import DEFAULT_PAGE_LIMIT, Page
 from repositories.patient_repository import PatientRepository
@@ -38,8 +44,27 @@ class EmergencyCaseIntakeView:
     updated_at: str
 
 
+@dataclass(frozen=True, slots=True)
+class EmergencyTriageView:
+    """Authorized clinical triage history returned only to the current doctor."""
+
+    triage_history_id: int
+    emergency_case_id: int
+    sequence_no: int
+    previous_triage_category: str | None
+    new_triage_category: str | None
+    change_reason: str | None
+    event_at: str | None
+    recorded_at: str
+    record_origin: str
+
+
 class EmergencyCaseService:
     """Authorize emergency intake workflows and keep writes atomic."""
+
+    TRIAGE_CATEGORIES = frozenset(
+        {"RED", "ORANGE", "YELLOW", "GREEN", "BLUE"}
+    )
 
     def __init__(
         self,
@@ -95,19 +120,6 @@ class EmergencyCaseService:
                     intake_notes=intake_notes,
                 )
             )
-            audit_log = self._create_audit(
-                actor.user_id,
-                "emergency_case_created",
-                int(case.emergency_case_id),
-                event_at,
-            )
-            self.case_repository.record_case_created(
-                case,
-                actor_user_id=actor.user_id,
-                audit_log_id=int(audit_log.audit_log_id),
-                event_at=event_at,
-            )
-
             if assigned_doctor_id is not None:
                 case = self._record_assignment(
                     case,
@@ -258,6 +270,308 @@ class EmergencyCaseService:
                     "Emergency case disappeared while its intake was being updated."
                 )
             return self._view(updated)
+
+    def update_triage(
+        self,
+        emergency_case_id: int,
+        triage_category: str,
+        session_token: str,
+        change_reason: str,
+    ) -> EmergencyTriageView | None:
+        """Append a triage event for the active doctor currently assigned."""
+        self._validate_id(emergency_case_id, "emergency_case_id")
+        self._validate_triage_category(triage_category)
+        self._validate_reason(change_reason)
+
+        with self.transaction_manager.transaction():
+            actor = self.authorization_service.require_emergency_case_access(
+                session_token,
+                emergency_case_id,
+                clinical=True,
+                write=True,
+            )
+            case = self.case_repository.find_by_id(emergency_case_id)
+            if case is None:
+                return None
+            if case.status not in {"Open", "In Treatment"} or case.closed_at is not None:
+                raise ValueError(
+                    "Triage can only be updated while the case is open."
+                )
+            if case.triage_category == triage_category:
+                raise ValueError(
+                    "The new triage category matches the current category."
+                )
+
+            event_at = self._now()
+            audit_log = self._create_audit(
+                actor.user_id,
+                "emergency_triage_updated",
+                emergency_case_id,
+                event_at,
+            )
+            history = self.case_repository.append_triage_history(
+                emergency_case_id,
+                triage_category,
+                previous_triage_category=case.triage_category,
+                actor_user_id=actor.user_id,
+                audit_log_id=int(audit_log.audit_log_id),
+                change_reason=change_reason.strip(),
+                event_at=event_at,
+            )
+            if history is None:
+                raise RuntimeError(
+                    "Emergency case disappeared while its triage was being updated."
+                )
+            return self._triage_view(history)
+
+    def get_triage_history(
+        self,
+        emergency_case_id: int,
+        session_token: str,
+    ) -> tuple[EmergencyTriageView, ...] | None:
+        """Read triage history for the active doctor currently assigned."""
+        self._validate_id(emergency_case_id, "emergency_case_id")
+
+        with self.transaction_manager.transaction():
+            self.authorization_service.require_emergency_case_access(
+                session_token,
+                emergency_case_id,
+                clinical=True,
+                write=True,
+            )
+            if self.case_repository.find_by_id(emergency_case_id) is None:
+                return None
+            history = self.case_repository.list_triage_history(emergency_case_id)
+            return tuple(self._triage_view(record) for record in history)
+
+    def update_outcome(
+        self,
+        emergency_case_id: int,
+        outcome_code: str,
+        session_token: str,
+        *,
+        outcome_explanation: str | None = None,
+        change_reason: str | None = None,
+    ) -> EmergencyOutcomeVersion | None:
+        """Append an outcome version for the active assigned doctor."""
+        self._validate_id(emergency_case_id, "emergency_case_id")
+        if not isinstance(outcome_code, str):
+            raise TypeError("outcome_code must be a string.")
+        normalized_code = outcome_code.strip()
+        if normalized_code not in {
+            "Discharged",
+            "Admitted",
+            "Transferred",
+            "Referred",
+            "Deceased",
+            "Other",
+        }:
+            raise ValueError("Unsupported emergency outcome code.")
+        normalized_explanation = self._optional_text(
+            outcome_explanation,
+            "outcome_explanation",
+        )
+        if normalized_code == "Other" and normalized_explanation is None:
+            raise ValueError("Other outcomes require an explanation.")
+        normalized_reason = self._optional_text(change_reason, "change_reason")
+
+        with self.transaction_manager.transaction("IMMEDIATE"):
+            actor = self.authorization_service.require_emergency_case_access(
+                session_token,
+                emergency_case_id,
+                clinical=True,
+                write=True,
+            )
+            case = self.case_repository.find_by_id(emergency_case_id)
+            if case is None:
+                return None
+            if case.status not in {"Open", "In Treatment"} or case.closed_at is not None:
+                raise ValueError("Outcome cannot be updated for a closed case.")
+            event_at = self._now()
+            audit_log = self._create_audit(
+                actor.user_id,
+                "emergency_outcome_updated",
+                emergency_case_id,
+                event_at,
+            )
+            return self.case_repository.append_outcome_version(
+                emergency_case_id,
+                normalized_code,
+                outcome_explanation=normalized_explanation,
+                change_reason=normalized_reason,
+                actor_user_id=actor.user_id,
+                audit_log_id=int(audit_log.audit_log_id),
+                event_at=event_at,
+            )
+
+    def get_outcome_history(
+        self,
+        emergency_case_id: int,
+        session_token: str,
+    ) -> tuple[EmergencyOutcomeVersion, ...] | None:
+        """Return outcome history only to the active assigned doctor."""
+        self._validate_id(emergency_case_id, "emergency_case_id")
+        with self.transaction_manager.transaction():
+            self.authorization_service.require_emergency_case_access(
+                session_token,
+                emergency_case_id,
+                clinical=True,
+            )
+            if self.case_repository.find_by_id(emergency_case_id) is None:
+                return None
+            return self.case_repository.list_outcome_versions(emergency_case_id)
+
+    def close_case(
+        self,
+        emergency_case_id: int,
+        session_token: str,
+        closure_summary: str,
+    ) -> EmergencyCaseIntakeView | None:
+        """Close an in-treatment case with one audit and two history events."""
+        self._validate_id(emergency_case_id, "emergency_case_id")
+        self._validate_reason(closure_summary)
+
+        with self.transaction_manager.transaction("IMMEDIATE"):
+            actor = self.authorization_service.require_emergency_case_access(
+                session_token,
+                emergency_case_id,
+                clinical=True,
+                write=True,
+            )
+            case = self.case_repository.find_by_id(emergency_case_id)
+            if case is None:
+                return None
+            if case.status != "In Treatment" or case.closed_at is not None:
+                raise ValueError("Only an open In Treatment case can be closed.")
+
+            event_at = self._now()
+            audit_log = self._create_audit(
+                actor.user_id,
+                "emergency_case_closed",
+                emergency_case_id,
+                event_at,
+            )
+            closure = self.case_repository.append_closure_version(
+                emergency_case_id,
+                event_at,
+                closed_by_user_id=actor.user_id,
+                closure_summary=closure_summary.strip(),
+                actor_user_id=actor.user_id,
+                audit_log_id=int(audit_log.audit_log_id),
+                event_at=event_at,
+            )
+            if closure is None:
+                raise RuntimeError(
+                    "Emergency case disappeared while it was being closed."
+                )
+            closed = self.case_repository.append_status_history(
+                emergency_case_id,
+                "Closed",
+                previous_status="In Treatment",
+                transition_type="status_changed",
+                change_reason=None,
+                actor_user_id=actor.user_id,
+                audit_log_id=int(audit_log.audit_log_id),
+                event_at=event_at,
+            )
+            if closed is None:
+                raise RuntimeError(
+                    "Emergency case disappeared while its closure was recorded."
+                )
+            saved = self.case_repository.find_by_id(emergency_case_id)
+            if saved is None:
+                raise RuntimeError(
+                    "Closed emergency case could not be read back."
+                )
+            return self._view(saved)
+
+    def get_closure_history(
+        self,
+        emergency_case_id: int,
+        session_token: str,
+    ) -> tuple[EmergencyClosureVersion, ...] | None:
+        """Return closure history only to the active assigned doctor."""
+        self._validate_id(emergency_case_id, "emergency_case_id")
+        with self.transaction_manager.transaction():
+            self.authorization_service.require_emergency_case_access(
+                session_token,
+                emergency_case_id,
+                clinical=True,
+            )
+            if self.case_repository.find_by_id(emergency_case_id) is None:
+                return None
+            return self.case_repository.list_closure_versions(emergency_case_id)
+
+    def reopen_case(
+        self,
+        emergency_case_id: int,
+        session_token: str,
+        reason: str,
+    ) -> EmergencyCaseIntakeView | None:
+        """Reopen a closed case for an active Admin with an active doctor."""
+        self._validate_id(emergency_case_id, "emergency_case_id")
+        self._validate_reason(reason)
+
+        with self.transaction_manager.transaction("IMMEDIATE"):
+            actor = self.authorization_service.require_permission(
+                session_token,
+                Permission.MANAGE_EMERGENCY_INTAKE,
+            )
+            if actor.role is not UserRole.ADMIN:
+                raise PermissionError("Only an Admin may reopen an emergency case.")
+            case = self.case_repository.find_by_id(emergency_case_id)
+            if case is None:
+                return None
+            if case.status != "Closed":
+                raise ValueError("Only a closed emergency case can be reopened.")
+            if case.assigned_doctor_id is None:
+                raise ValueError("A responsible doctor is required to reopen a case.")
+            self._require_active_doctor(case.assigned_doctor_id)
+
+            event_at = self._now()
+            audit_log = self._create_audit(
+                actor.user_id,
+                "emergency_case_reopened",
+                emergency_case_id,
+                event_at,
+            )
+            reopened = self.case_repository.append_status_history(
+                emergency_case_id,
+                "Open",
+                previous_status="Closed",
+                transition_type="reopened",
+                change_reason=reason.strip(),
+                actor_user_id=actor.user_id,
+                audit_log_id=int(audit_log.audit_log_id),
+                event_at=event_at,
+            )
+            if reopened is None:
+                raise RuntimeError(
+                    "Emergency case disappeared while it was being reopened."
+                )
+            saved = self.case_repository.find_by_id(emergency_case_id)
+            if saved is None:
+                raise RuntimeError(
+                    "Reopened emergency case could not be read back."
+                )
+            return self._view(saved)
+
+    def get_status_history(
+        self,
+        emergency_case_id: int,
+        session_token: str,
+    ) -> tuple[EmergencyStatusHistory, ...] | None:
+        """Return operational status history to authorized case viewers."""
+        self._validate_id(emergency_case_id, "emergency_case_id")
+        with self.transaction_manager.transaction():
+            self.authorization_service.require_emergency_case_access(
+                session_token,
+                emergency_case_id,
+                clinical=False,
+            )
+            if self.case_repository.find_by_id(emergency_case_id) is None:
+                return None
+            return self.case_repository.list_status_history(emergency_case_id)
 
     def find_case(
         self,
@@ -441,6 +755,33 @@ class EmergencyCaseService:
             )
         )
 
+    @classmethod
+    def _validate_triage_category(cls, triage_category: str) -> None:
+        if (
+            not isinstance(triage_category, str)
+            or triage_category not in cls.TRIAGE_CATEGORIES
+        ):
+            raise ValueError(
+                "triage_category must be one of "
+                "RED, ORANGE, YELLOW, GREEN, or BLUE."
+            )
+
+    @staticmethod
+    def _triage_view(
+        history: EmergencyTriageHistory,
+    ) -> EmergencyTriageView:
+        return EmergencyTriageView(
+            triage_history_id=history.triage_history_id,
+            emergency_case_id=history.emergency_case_id,
+            sequence_no=history.sequence_no,
+            previous_triage_category=history.previous_triage_category,
+            new_triage_category=history.new_triage_category,
+            change_reason=history.change_reason,
+            event_at=history.event_at,
+            recorded_at=history.recorded_at,
+            record_origin=history.record_origin,
+        )
+
     @staticmethod
     def _view(case: EmergencyCase) -> EmergencyCaseIntakeView:
         if case.emergency_case_id is None or case.created_at is None:
@@ -486,3 +827,12 @@ class EmergencyCaseService:
     def _validate_reason(reason: str) -> None:
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("A non-empty change reason is required.")
+
+    @staticmethod
+    def _optional_text(value: str | None, name: str) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise TypeError(f"{name} must be a string or None.")
+        normalized = value.strip()
+        return normalized or None

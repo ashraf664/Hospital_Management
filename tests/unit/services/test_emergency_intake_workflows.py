@@ -102,6 +102,53 @@ class EmergencyIntakeWorkflowTests(unittest.TestCase):
             self.connection.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
         )
 
+    def emergency_counts(self, case_id: int) -> dict[str, int]:
+        return {
+            "audit_logs": self.audit_count(),
+            "emergency_outcome_versions": int(
+                self.connection.execute(
+                    """
+                    SELECT COUNT(*) FROM emergency_outcome_versions
+                    WHERE emergency_case_id = ?
+                    """,
+                    (case_id,),
+                ).fetchone()[0]
+            ),
+            "emergency_closure_versions": int(
+                self.connection.execute(
+                    """
+                    SELECT COUNT(*) FROM emergency_closure_versions
+                    WHERE emergency_case_id = ?
+                    """,
+                    (case_id,),
+                ).fetchone()[0]
+            ),
+            "emergency_status_history": int(
+                self.connection.execute(
+                    """
+                    SELECT COUNT(*) FROM emergency_status_history
+                    WHERE emergency_case_id = ?
+                    """,
+                    (case_id,),
+                ).fetchone()[0]
+            ),
+        }
+
+    def assert_case_state(
+        self,
+        case_id: int,
+        *,
+        status: str,
+        closed_at: str | None,
+        counts: dict[str, int],
+    ) -> None:
+        case = self.cases.find_by_id(case_id)
+        self.assertIsNotNone(case)
+        assert case is not None
+        self.assertEqual(case.status, status)
+        self.assertEqual(case.closed_at, closed_at)
+        self.assertEqual(self.emergency_counts(case_id), counts)
+
     def close_assigned_case(self, emergency_case_id: int) -> None:
         treatment_time = datetime.now(timezone.utc)
         treatment_at = treatment_time.isoformat(timespec="milliseconds").replace(
@@ -178,6 +225,378 @@ class EmergencyIntakeWorkflowTests(unittest.TestCase):
                 ),
             )
 
+    def move_case_to_treatment(self, emergency_case_id: int) -> None:
+        event_at = self.service._now()
+        with self.service.transaction_manager.transaction():
+            audit = self.service._create_audit(
+                self.doctor_user_id,
+                "emergency_status_changed",
+                emergency_case_id,
+                event_at,
+            )
+            history = self.cases.append_status_history(
+                emergency_case_id,
+                "In Treatment",
+                previous_status="Open",
+                transition_type="status_changed",
+                change_reason=None,
+                actor_user_id=self.doctor_user_id,
+                audit_log_id=int(audit.audit_log_id),
+                event_at=event_at,
+            )
+            self.assertIsNotNone(history)
+
+    def create_assigned_case(self) -> int:
+        case = self.service.create_case(
+            self.receptionist_session,
+            assigned_doctor_id=int(self.doctor.doctor_id),
+            assignment_reason="Synthetic assignment",
+        )
+        return int(case.emergency_case_id)
+
+    def test_outcome_workflow_is_doctor_scoped_and_versioned(self) -> None:
+        case_id = self.create_assigned_case()
+
+        outcome = self.service.update_outcome(
+            case_id,
+            "Other",
+            self.doctor_session,
+            outcome_explanation="Transferred for specialist care",
+        )
+
+        self.assertIsNotNone(outcome)
+        assert outcome is not None
+        self.assertEqual(outcome.version_no, 1)
+        self.assertEqual(
+            self.service.get_outcome_history(case_id, self.doctor_session),
+            (outcome,),
+        )
+        audit = self.connection.execute(
+            """
+            SELECT details
+            FROM audit_logs
+            WHERE audit_log_id = ?
+            """,
+            (outcome.audit_log_id,),
+        ).fetchone()
+        self.assertEqual(audit["details"], "")
+        self.assertNotIn("Transferred for specialist care", audit["details"])
+
+        with self.assertRaises(PermissionError):
+            self.service.get_outcome_history(case_id, self.admin_session)
+
+    def test_clinical_history_requires_current_active_assigned_doctor(self) -> None:
+        case_id = self.create_assigned_case()
+        outcome = self.service.update_outcome(
+            case_id,
+            "Other",
+            self.doctor_session,
+            outcome_explanation="Synthetic clinical explanation",
+        )
+        self.assertIsNotNone(outcome)
+
+        other_user_id = self.create_user(
+            "synthetic-unassigned-doctor",
+            UserRole.DOCTOR,
+        )
+        other_doctor = self.doctors.create(
+            Doctor(
+                user_id=other_user_id,
+                department_id=int(self.doctor.department_id),
+                full_name="Synthetic Unassigned Doctor",
+                specialty="Emergency Medicine",
+            )
+        )
+        other_session = self.sessions.issue(other_user_id)
+
+        for session in (
+            self.admin_session,
+            self.owner_session,
+            self.receptionist_session,
+            other_session,
+        ):
+            with self.assertRaises(PermissionError):
+                self.service.get_outcome_history(case_id, session)
+
+        self.connection.execute(
+            "UPDATE users SET is_active = 0 WHERE user_id = ?",
+            (self.doctor_user_id,),
+        )
+        with self.assertRaises(PermissionError):
+            self.service.get_outcome_history(case_id, self.doctor_session)
+
+        self.connection.execute(
+            "UPDATE users SET is_active = 1 WHERE user_id = ?",
+            (self.doctor_user_id,),
+        )
+        self.service.assign_doctor(
+            case_id,
+            int(other_doctor.doctor_id),
+            self.admin_session,
+            "Synthetic reassignment",
+        )
+        with self.assertRaises(PermissionError):
+            self.service.get_outcome_history(case_id, self.doctor_session)
+        self.assertEqual(
+            len(self.service.get_outcome_history(case_id, other_session) or ()),
+            1,
+        )
+
+    def test_close_case_orders_audit_closure_then_status_atomically(self) -> None:
+        case_id = self.create_assigned_case()
+        self.move_case_to_treatment(case_id)
+
+        closed = self.service.close_case(
+            case_id,
+            self.doctor_session,
+            "Clinical treatment completed",
+        )
+
+        self.assertIsNotNone(closed)
+        assert closed is not None
+        self.assertEqual(closed.status, "Closed")
+        status = self.connection.execute(
+            """
+            SELECT new_status, audit_log_id
+            FROM emergency_status_history
+            WHERE emergency_case_id = ?
+            ORDER BY sequence_no DESC
+            LIMIT 1
+            """,
+            (case_id,),
+        ).fetchone()
+        closure = self.connection.execute(
+            """
+            SELECT closure_summary, audit_log_id
+            FROM emergency_closure_versions
+            WHERE emergency_case_id = ?
+            """,
+            (case_id,),
+        ).fetchone()
+        self.assertEqual(status["new_status"], "Closed")
+        self.assertEqual(status["audit_log_id"], closure["audit_log_id"])
+        self.assertEqual(closure["closure_summary"], "Clinical treatment completed")
+        audit = self.connection.execute(
+            """
+            SELECT details
+            FROM audit_logs
+            WHERE audit_log_id = ?
+            """,
+            (closure["audit_log_id"],),
+        ).fetchone()
+        self.assertEqual(audit["details"], "")
+
+    def test_close_case_rolls_back_audit_and_closure_when_status_fails(self) -> None:
+        case_id = self.create_assigned_case()
+        self.move_case_to_treatment(case_id)
+        before = self.emergency_counts(case_id)
+        self.connection.execute(
+            f"""
+            CREATE TEMP TRIGGER reject_service_close_status
+            BEFORE INSERT ON emergency_status_history
+            WHEN NEW.emergency_case_id = {case_id}
+                AND NEW.new_status = 'Closed'
+            BEGIN
+                SELECT RAISE(ABORT, 'synthetic close failure');
+            END
+            """
+        )
+        try:
+            with self.assertRaises(PersistenceConstraintError):
+                self.service.close_case(
+                    case_id,
+                    self.doctor_session,
+                    "Synthetic rollback closure",
+                )
+        finally:
+            self.connection.execute(
+                "DROP TRIGGER reject_service_close_status"
+            )
+
+        self.assert_case_state(
+            case_id,
+            status="In Treatment",
+            closed_at=None,
+            counts=before,
+        )
+
+    def test_close_case_rolls_back_when_audit_fails(self) -> None:
+        case_id = self.create_assigned_case()
+        self.move_case_to_treatment(case_id)
+        before = self.emergency_counts(case_id)
+        self.connection.execute(
+            """
+            CREATE TEMP TRIGGER reject_service_close_audit
+            BEFORE INSERT ON audit_logs
+            WHEN NEW.action = 'emergency_case_closed'
+            BEGIN
+                SELECT RAISE(ABORT, 'synthetic close audit failure');
+            END
+            """
+        )
+        try:
+            with self.assertRaises(PersistenceConstraintError):
+                self.service.close_case(
+                    case_id,
+                    self.doctor_session,
+                    "Synthetic audit rollback closure",
+                )
+        finally:
+            self.connection.execute(
+                "DROP TRIGGER reject_service_close_audit"
+            )
+        self.assert_case_state(
+            case_id,
+            status="In Treatment",
+            closed_at=None,
+            counts=before,
+        )
+
+    def test_close_case_rolls_back_when_closure_version_fails(self) -> None:
+        case_id = self.create_assigned_case()
+        self.move_case_to_treatment(case_id)
+        before = self.emergency_counts(case_id)
+        self.connection.execute(
+            """
+            CREATE TEMP TRIGGER reject_service_close_closure
+            BEFORE INSERT ON emergency_closure_versions
+            BEGIN
+                SELECT RAISE(ABORT, 'synthetic close closure failure');
+            END
+            """
+        )
+        try:
+            with self.assertRaises(PersistenceConstraintError):
+                self.service.close_case(
+                    case_id,
+                    self.doctor_session,
+                    "Synthetic closure rollback",
+                )
+        finally:
+            self.connection.execute(
+                "DROP TRIGGER reject_service_close_closure"
+            )
+        self.assert_case_state(
+            case_id,
+            status="In Treatment",
+            closed_at=None,
+            counts=before,
+        )
+
+    def test_reopen_case_requires_admin_and_active_doctor(self) -> None:
+        case_id = self.create_assigned_case()
+        self.close_assigned_case(case_id)
+
+        reopened = self.service.reopen_case(
+            case_id,
+            self.admin_session,
+            "Admin approved reassessment",
+        )
+
+        self.assertIsNotNone(reopened)
+        assert reopened is not None
+        self.assertEqual(reopened.status, "Open")
+        self.assertIsNone(
+            self.cases.find_by_id(case_id).closed_at
+        )
+        status = self.connection.execute(
+            """
+            SELECT previous_status, new_status, transition_type, change_reason
+            FROM emergency_status_history
+            WHERE emergency_case_id = ?
+            ORDER BY sequence_no DESC
+            LIMIT 1
+            """,
+            (case_id,),
+        ).fetchone()
+        self.assertEqual(status["previous_status"], "Closed")
+        self.assertEqual(status["new_status"], "Open")
+        self.assertEqual(status["transition_type"], "reopened")
+        self.assertEqual(status["change_reason"], "Admin approved reassessment")
+
+        with self.assertRaises(PermissionError):
+            self.service.reopen_case(
+                case_id,
+                self.doctor_session,
+                "Doctor cannot reopen",
+            )
+
+    def test_reopen_case_rolls_back_when_audit_fails(self) -> None:
+        case_id = self.create_assigned_case()
+        self.close_assigned_case(case_id)
+        before = self.emergency_counts(case_id)
+        closed_at = self.cases.find_by_id(case_id).closed_at
+        self.connection.execute(
+            """
+            CREATE TEMP TRIGGER reject_service_reopen_audit
+            BEFORE INSERT ON audit_logs
+            WHEN NEW.action = 'emergency_case_reopened'
+            BEGIN
+                SELECT RAISE(ABORT, 'synthetic reopen audit failure');
+            END
+            """
+        )
+        try:
+            with self.assertRaises(PersistenceConstraintError):
+                self.service.reopen_case(
+                    case_id,
+                    self.admin_session,
+                    "Synthetic audit rollback reopen",
+                )
+        finally:
+            self.connection.execute(
+                "DROP TRIGGER reject_service_reopen_audit"
+            )
+        self.assert_case_state(
+            case_id,
+            status="Closed",
+            closed_at=closed_at,
+            counts=before,
+        )
+
+    def test_reopen_case_rolls_back_when_status_history_fails(self) -> None:
+        case_id = self.create_assigned_case()
+        self.close_assigned_case(case_id)
+        before = self.emergency_counts(case_id)
+        closed_at = self.cases.find_by_id(case_id).closed_at
+        self.connection.execute(
+            """
+            CREATE TEMP TRIGGER reject_service_reopen_status
+            BEFORE INSERT ON emergency_status_history
+            WHEN NEW.transition_type = 'reopened'
+            BEGIN
+                SELECT RAISE(ABORT, 'synthetic reopen status failure');
+            END
+            """
+        )
+        try:
+            with self.assertRaises(PersistenceConstraintError):
+                self.service.reopen_case(
+                    case_id,
+                    self.admin_session,
+                    "Synthetic status rollback reopen",
+                )
+        finally:
+            self.connection.execute(
+                "DROP TRIGGER reject_service_reopen_status"
+            )
+        self.assert_case_state(
+            case_id,
+            status="Closed",
+            closed_at=closed_at,
+            counts=before,
+        )
+
+    def test_status_history_is_operational_but_clinical_histories_are_restricted(
+        self,
+    ) -> None:
+        case_id = self.create_assigned_case()
+        self.assertIsNotNone(
+            self.service.get_status_history(case_id, self.admin_session)
+        )
+        with self.assertRaises(PermissionError):
+            self.service.get_closure_history(case_id, self.admin_session)
+
     def test_create_case_records_status_intake_and_audit_without_exposing_notes(self) -> None:
         before = self.connection.execute(
             "SELECT COUNT(*) FROM audit_logs WHERE action = 'emergency_case_created'"
@@ -226,10 +645,23 @@ class EmergencyIntakeWorkflowTests(unittest.TestCase):
         self.assertEqual(status["new_status"], "Open")
         self.assertEqual(status["audit_log_id"], intake["audit_log_id"])
         audit_details = self.connection.execute(
-            "SELECT details FROM audit_logs WHERE audit_log_id = ?",
+            """
+            SELECT audit_log_id, entity_id, details
+            FROM audit_logs
+            WHERE audit_log_id = ?
+            """,
             (intake["audit_log_id"],),
-        ).fetchone()["details"]
-        self.assertNotIn("Synthetic restricted intake notes", audit_details)
+        ).fetchone()
+        self.assertEqual(status["audit_log_id"], audit_details["audit_log_id"])
+        self.assertEqual(intake["audit_log_id"], audit_details["audit_log_id"])
+        self.assertEqual(
+            audit_details["entity_id"],
+            str(case.emergency_case_id),
+        )
+        self.assertNotIn(
+            "Synthetic restricted intake notes",
+            audit_details["details"],
+        )
 
     def test_case_number_generation_retries_a_collision(self) -> None:
         with patch(
@@ -413,6 +845,368 @@ class EmergencyIntakeWorkflowTests(unittest.TestCase):
         self.assertEqual(histories[1]["previous_intake_notes_snapshot"], "Synthetic prior note")
         self.assertEqual(histories[1]["intake_notes_snapshot"], "Synthetic corrected note")
         self.assertEqual(histories[1]["change_reason"], "Synthetic correction reason")
+
+    def test_triage_updates_are_versioned_and_readable_by_current_doctor(self) -> None:
+        case = self.service.create_case(
+            self.receptionist_session,
+            assigned_doctor_id=int(self.doctor.doctor_id),
+            assignment_reason="Synthetic triage assignment",
+        )
+
+        first = self.service.update_triage(
+            case.emergency_case_id,
+            "RED",
+            self.doctor_session,
+            "Synthetic first triage",
+        )
+        second = self.service.update_triage(
+            case.emergency_case_id,
+            "ORANGE",
+            self.doctor_session,
+            "Synthetic second triage",
+        )
+
+        self.assertEqual(first.sequence_no, 1)
+        self.assertIsNone(first.previous_triage_category)
+        self.assertEqual(second.sequence_no, 2)
+        self.assertEqual(second.previous_triage_category, "RED")
+        self.assertEqual(
+            self.cases.find_by_id(case.emergency_case_id).triage_category,
+            "ORANGE",
+        )
+        history = self.service.get_triage_history(
+            case.emergency_case_id,
+            self.doctor_session,
+        )
+        self.assertEqual(
+            [(item.sequence_no, item.new_triage_category) for item in history],
+            [(1, "RED"), (2, "ORANGE")],
+        )
+        audit = self.connection.execute(
+            """
+            SELECT action, details
+            FROM audit_logs
+            WHERE action = 'emergency_triage_updated'
+            ORDER BY audit_log_id DESC
+            LIMIT 1
+            """
+        ).fetchone()
+        self.assertEqual(audit["action"], "emergency_triage_updated")
+        self.assertEqual(audit["details"], "")
+        self.assertNotIn("ORANGE", audit["details"])
+
+    def test_triage_history_reads_migration_baseline_and_application_events(self) -> None:
+        case = self.service.create_case(
+            self.receptionist_session,
+            assigned_doctor_id=int(self.doctor.doctor_id),
+            assignment_reason="Synthetic triage assignment",
+        )
+        self.connection.execute(
+            """
+            INSERT INTO emergency_triage_history (
+                emergency_case_id, sequence_no, new_triage_category,
+                record_origin
+            )
+            VALUES (?, 1, NULL, 'migration_baseline')
+            """,
+            (case.emergency_case_id,),
+        )
+
+        self.service.update_triage(
+            case.emergency_case_id,
+            "GREEN",
+            self.doctor_session,
+            "Synthetic application triage",
+        )
+        history = self.service.get_triage_history(
+            case.emergency_case_id,
+            self.doctor_session,
+        )
+
+        self.assertEqual(len(history), 2)
+        baseline, application_event = history
+        self.assertEqual(baseline.sequence_no, 1)
+        self.assertEqual(baseline.record_origin, "migration_baseline")
+        self.assertIsNone(baseline.new_triage_category)
+        self.assertIsNone(baseline.change_reason)
+        self.assertIsNone(baseline.event_at)
+        self.assertEqual(application_event.sequence_no, 2)
+        self.assertEqual(application_event.record_origin, "application_event")
+        self.assertEqual(application_event.new_triage_category, "GREEN")
+        self.assertEqual(application_event.change_reason, "Synthetic application triage")
+        self.assertIsNotNone(application_event.event_at)
+        repository_history = self.cases.list_triage_history(
+            case.emergency_case_id
+        )
+        self.assertIsNone(repository_history[0].actor_user_id)
+        self.assertIsNone(repository_history[0].audit_log_id)
+        self.assertEqual(repository_history[1].actor_user_id, self.doctor_user_id)
+        self.assertIsNotNone(repository_history[1].audit_log_id)
+
+    def test_triage_validation_rejects_invalid_reason_category_and_no_change(self) -> None:
+        case = self.service.create_case(
+            self.receptionist_session,
+            assigned_doctor_id=int(self.doctor.doctor_id),
+            assignment_reason="Synthetic triage assignment",
+        )
+        for category in ("PURPLE", "", "red"):
+            with self.subTest(category=category):
+                with self.assertRaises(ValueError):
+                    self.service.update_triage(
+                        case.emergency_case_id,
+                        category,
+                        self.doctor_session,
+                        "Synthetic triage reason",
+                    )
+        for reason in ("", "   "):
+            with self.subTest(reason=repr(reason)):
+                with self.assertRaises(ValueError):
+                    self.service.update_triage(
+                        case.emergency_case_id,
+                        "RED",
+                        self.doctor_session,
+                        reason,
+                    )
+        self.service.update_triage(
+            case.emergency_case_id,
+            "RED",
+            self.doctor_session,
+            "Synthetic initial triage",
+        )
+        audit_count = self.audit_count()
+        with self.assertRaisesRegex(ValueError, "matches the current"):
+            self.service.update_triage(
+                case.emergency_case_id,
+                "RED",
+                self.doctor_session,
+                "Synthetic duplicate triage",
+            )
+        self.assertEqual(self.audit_count(), audit_count)
+
+    def test_triage_is_doctor_only_and_requires_current_active_assignment(self) -> None:
+        case = self.service.create_case(
+            self.receptionist_session,
+            assigned_doctor_id=int(self.doctor.doctor_id),
+            assignment_reason="Synthetic triage assignment",
+        )
+        for session_token, role in (
+            (self.owner_session, UserRole.OWNER),
+            (self.admin_session, UserRole.ADMIN),
+            (self.receptionist_session, UserRole.RECEPTIONIST),
+        ):
+            with self.subTest(role=role):
+                with self.assertRaises(PermissionError):
+                    self.service.update_triage(
+                        case.emergency_case_id,
+                        "RED",
+                        session_token,
+                        "Synthetic unauthorized triage",
+                    )
+                with self.assertRaises(PermissionError):
+                    self.service.get_triage_history(
+                        case.emergency_case_id,
+                        session_token,
+                    )
+
+        other_user_id = self.create_user(
+            "synthetic-triage-other-doctor",
+            UserRole.DOCTOR,
+        )
+        other_doctor = self.doctors.create(
+            Doctor(
+                user_id=other_user_id,
+                department_id=int(self.doctor.department_id),
+                full_name="Synthetic Other Triage Doctor",
+                specialty="Emergency Medicine",
+            )
+        )
+        other_session = self.sessions.issue(other_user_id)
+        with self.assertRaises(PermissionError):
+            self.service.update_triage(
+                case.emergency_case_id,
+                "RED",
+                other_session,
+                "Synthetic previous doctor attempt",
+            )
+        self.service.assign_doctor(
+            case.emergency_case_id,
+            int(other_doctor.doctor_id),
+            self.receptionist_session,
+            "Synthetic triage reassignment",
+        )
+        with self.assertRaises(PermissionError):
+            self.service.get_triage_history(
+                case.emergency_case_id,
+                self.doctor_session,
+            )
+        with self.assertRaises(PermissionError):
+            self.service.update_triage(
+                case.emergency_case_id,
+                "RED",
+                self.doctor_session,
+                "Synthetic stale doctor attempt",
+            )
+
+    def test_triage_rejects_inactive_account_profile_and_closed_case(self) -> None:
+        case = self.service.create_case(
+            self.receptionist_session,
+            assigned_doctor_id=int(self.doctor.doctor_id),
+            assignment_reason="Synthetic triage assignment",
+        )
+        self.connection.execute(
+            "UPDATE users SET is_active = 0 WHERE user_id = ?",
+            (self.doctor_user_id,),
+        )
+        with self.assertRaises(PermissionError):
+            self.service.update_triage(
+                case.emergency_case_id,
+                "RED",
+                self.doctor_session,
+                "Synthetic inactive account attempt",
+            )
+        self.connection.execute(
+            "UPDATE users SET is_active = 1 WHERE user_id = ?",
+            (self.doctor_user_id,),
+        )
+        self.connection.execute(
+            "UPDATE doctors SET is_active = 0 WHERE doctor_id = ?",
+            (self.doctor.doctor_id,),
+        )
+        with self.assertRaises(PermissionError):
+            self.service.update_triage(
+                case.emergency_case_id,
+                "RED",
+                self.doctor_session,
+                "Synthetic inactive profile attempt",
+            )
+        self.connection.execute(
+            "UPDATE doctors SET is_active = 1 WHERE doctor_id = ?",
+            (self.doctor.doctor_id,),
+        )
+        self.close_assigned_case(case.emergency_case_id)
+        audit_count = self.audit_count()
+        with self.assertRaises(ValueError):
+            self.service.update_triage(
+                case.emergency_case_id,
+                "RED",
+                self.doctor_session,
+                "Synthetic closed case attempt",
+            )
+        self.assertEqual(self.audit_count(), audit_count)
+        self.assertIsNone(
+            self.cases.find_by_id(case.emergency_case_id).triage_category
+        )
+
+    def test_reopened_case_accepts_new_triage_from_current_doctor(self) -> None:
+        case = self.service.create_case(
+            self.receptionist_session,
+            assigned_doctor_id=int(self.doctor.doctor_id),
+            assignment_reason="Synthetic triage assignment",
+        )
+        self.service.update_triage(
+            case.emergency_case_id,
+            "RED",
+            self.doctor_session,
+            "Synthetic initial triage",
+        )
+        self.close_assigned_case(case.emergency_case_id)
+        reopen_at = self.service._now()
+        with self.service.transaction_manager.transaction():
+            audit = self.service._create_audit(
+                self.admin_id,
+                "emergency_case_reopened",
+                case.emergency_case_id,
+                reopen_at,
+            )
+            self.connection.execute(
+                """
+                INSERT INTO emergency_status_history (
+                    emergency_case_id, sequence_no, previous_status, new_status,
+                    transition_type, change_reason, record_origin, event_at,
+                    actor_user_id, audit_log_id
+                )
+                VALUES (?, 4, 'Closed', 'Open', 'reopened',
+                        'Synthetic reopen', 'application_event', ?, ?, ?)
+                """,
+                (
+                    case.emergency_case_id,
+                    reopen_at,
+                    self.admin_id,
+                    audit.audit_log_id,
+                ),
+            )
+        reopened = self.service.update_triage(
+            case.emergency_case_id,
+            "YELLOW",
+            self.doctor_session,
+            "Synthetic post-reopen triage",
+        )
+        self.assertEqual(reopened.new_triage_category, "YELLOW")
+        self.assertEqual(reopened.sequence_no, 2)
+
+    def test_triage_history_failure_rolls_back_audit_and_current_value(self) -> None:
+        case = self.service.create_case(
+            self.receptionist_session,
+            assigned_doctor_id=int(self.doctor.doctor_id),
+            assignment_reason="Synthetic triage assignment",
+        )
+        audit_count = self.audit_count()
+        self.connection.execute(
+            """
+            CREATE TEMP TRIGGER reject_test_triage_history
+            BEFORE INSERT ON emergency_triage_history
+            BEGIN
+                SELECT RAISE(ABORT, 'synthetic triage history failure');
+            END
+            """
+        )
+        with self.assertRaises(PersistenceConstraintError) as raised:
+            self.service.update_triage(
+                case.emergency_case_id,
+                "RED",
+                self.doctor_session,
+                "Synthetic history rollback",
+            )
+        self.assertIsInstance(raised.exception.__cause__, sqlite3.IntegrityError)
+        self.connection.execute("DROP TRIGGER reject_test_triage_history")
+        self.assertEqual(self.audit_count(), audit_count)
+        self.assertIsNone(
+            self.cases.find_by_id(case.emergency_case_id).triage_category
+        )
+        self.assertEqual(
+            self.connection.execute(
+                """
+                SELECT COUNT(*) FROM emergency_triage_history
+                WHERE emergency_case_id = ?
+                """,
+                (case.emergency_case_id,),
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_triage_audit_failure_rolls_back_history_and_current_value(self) -> None:
+        case = self.service.create_case(
+            self.receptionist_session,
+            assigned_doctor_id=int(self.doctor.doctor_id),
+            assignment_reason="Synthetic triage assignment",
+        )
+        audit_count = self.audit_count()
+        with patch.object(
+            self.service.audit_log_repository,
+            "create",
+            side_effect=sqlite3.IntegrityError("synthetic triage audit failure"),
+        ):
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.service.update_triage(
+                    case.emergency_case_id,
+                    "RED",
+                    self.doctor_session,
+                    "Synthetic audit rollback",
+                )
+        self.assertEqual(self.audit_count(), audit_count)
+        self.assertIsNone(
+            self.cases.find_by_id(case.emergency_case_id).triage_category
+        )
 
     def test_closed_case_rejects_intake_updates_without_audit_or_history(self) -> None:
         case = self.service.create_case(
@@ -822,12 +1616,18 @@ class EmergencyIntakeWorkflowTests(unittest.TestCase):
             self.service.create_case(self.receptionist_session)
         self.assertIsInstance(raised.exception.__cause__, sqlite3.IntegrityError)
         self.assertEqual(self.audit_count(), before)
-        self.assertEqual(
-            self.connection.execute(
-                "SELECT COUNT(*) FROM emergency_cases"
-            ).fetchone()[0],
-            0,
-        )
+        for table in (
+            "emergency_cases",
+            "audit_logs",
+            "emergency_status_history",
+            "emergency_intake_history",
+        ):
+            self.assertEqual(
+                self.connection.execute(
+                    f"SELECT COUNT(*) FROM {table}"
+                ).fetchone()[0],
+                0,
+            )
         self.connection.execute("DROP TRIGGER reject_test_status_history")
 
         case = self.service.create_case(self.receptionist_session)
@@ -862,6 +1662,53 @@ class EmergencyIntakeWorkflowTests(unittest.TestCase):
             ).fetchone()[0],
             0,
         )
+
+    def test_audit_failure_rolls_back_case(self) -> None:
+        self.connection.execute(
+            """
+            CREATE TEMP TRIGGER reject_test_creation_audit
+            BEFORE INSERT ON audit_logs
+            WHEN NEW.action = 'emergency_case_created'
+            BEGIN
+                SELECT RAISE(ABORT, 'synthetic audit failure');
+            END
+            """
+        )
+        with self.assertRaises(PersistenceConstraintError):
+            self.service.create_case(self.receptionist_session)
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM emergency_cases"
+            ).fetchone()[0],
+            0,
+        )
+        self.assertEqual(self.audit_count(), 0)
+
+    def test_intake_history_failure_rolls_back_case_audit_and_status(self) -> None:
+        self.connection.execute(
+            """
+            CREATE TEMP TRIGGER reject_test_creation_intake
+            BEFORE INSERT ON emergency_intake_history
+            WHEN NEW.event_type = 'case_created'
+            BEGIN
+                SELECT RAISE(ABORT, 'synthetic intake history failure');
+            END
+            """
+        )
+        with self.assertRaises(PersistenceConstraintError):
+            self.service.create_case(self.receptionist_session)
+        for table in (
+            "emergency_cases",
+            "audit_logs",
+            "emergency_status_history",
+            "emergency_intake_history",
+        ):
+            self.assertEqual(
+                self.connection.execute(
+                    f"SELECT COUNT(*) FROM {table}"
+                ).fetchone()[0],
+                0,
+            )
 
     def test_search_and_reopened_database_retain_case_without_notes_in_view(self) -> None:
         case = self.service.create_case(

@@ -17,6 +17,11 @@ The application initializes its SQLite database at
 single initial Owner account. Subsequent launches show the staff sign-in
 screen. Passwords must contain at least 12 characters.
 
+SQLite uses WAL mode with full synchronous durability. While the application
+is running, SQLite may create `-wal` and `-shm` files next to the `.db` file.
+Backups must include the `.db` and its `-wal` and `-shm` files, or be taken
+while the application is closed.
+
 ## Current interface
 
 - English interface with support for Arabic usernames and text.

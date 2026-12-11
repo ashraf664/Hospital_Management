@@ -15,19 +15,32 @@ class ConnectionManager:
         *,
         timeout: float = 5.0,
     ) -> None:
+        self._is_memory_database = str(database_path) == ":memory:"
         self.database_path = Path(database_path)
         self.timeout = timeout
 
     def connect(self) -> sqlite3.Connection:
-        """Open a connection with foreign-key enforcement enabled."""
-        self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        """Open a connection with durable journaling and foreign keys enabled."""
+        if not self._is_memory_database:
+            self.database_path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(
-            self.database_path,
+            ":memory:" if self._is_memory_database else self.database_path,
             timeout=self.timeout,
             isolation_level=None,
         )
         try:
             connection.row_factory = sqlite3.Row
+            if not self._is_memory_database:
+                connection.execute("PRAGMA journal_mode = WAL")
+                journal_mode = connection.execute(
+                    "PRAGMA journal_mode"
+                ).fetchone()[0]
+                if str(journal_mode).lower() != "wal":
+                    raise sqlite3.DatabaseError(
+                        "SQLite WAL journal mode could not be enabled "
+                        "for the file database."
+                    )
+            connection.execute("PRAGMA synchronous = FULL")
             connection.execute("PRAGMA foreign_keys = ON")
             connection.execute(f"PRAGMA busy_timeout = {int(self.timeout * 1000)}")
             enabled = connection.execute("PRAGMA foreign_keys").fetchone()[0]

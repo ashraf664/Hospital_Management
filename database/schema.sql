@@ -142,7 +142,7 @@ CREATE TABLE appointments (
             AND julianday(scheduled_end) > julianday(scheduled_start)
         ),
     status TEXT NOT NULL
-        CHECK (length(trim(status)) > 0),
+            CHECK (length(trim(status)) > 0),
     reason TEXT,
     cancellation_reason TEXT,
     created_by_user_id INTEGER NOT NULL
@@ -173,7 +173,7 @@ CREATE TABLE emergency_cases (
         REFERENCES users(user_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
     triage_category TEXT,
     status TEXT NOT NULL
-        CHECK (length(trim(status)) > 0),
+        CHECK (status IN ('Open', 'In Treatment', 'Closed')),
     arrival_at TEXT NOT NULL
         CHECK (
             arrival_at GLOB '????-??-??T??:??:??*Z'

@@ -10,9 +10,12 @@ from services import (
     AuthenticationService,
     AuthorizationService,
     AppointmentService,
+    AssignmentService,
+    AuditService,
     DepartmentService,
     DoctorService,
     EmergencyCaseService,
+    MedicalRecordService,
     PatientService,
     UserAdministrationService,
 )
@@ -27,7 +30,10 @@ class ServiceContainer:
     doctors: DoctorService
     patients: PatientService
     appointments: AppointmentService
+    assignments: AssignmentService
     emergency_cases: EmergencyCaseService
+    medical_records: MedicalRecordService
+    audit: AuditService
     _connection: sqlite3.Connection = field(repr=False)
 
     def close(self) -> None:
@@ -53,7 +59,10 @@ def create_service_container(database_path: str | Path) -> ServiceContainer:
         doctors = DoctorService(connection, authorization)
         patients = PatientService(connection, authorization)
         appointments = AppointmentService(connection, authorization)
+        assignments = AssignmentService(connection, authorization)
         emergency_cases = EmergencyCaseService(connection, authorization)
+        medical_records = MedicalRecordService(connection, authorization)
+        audit = AuditService(connection, authorization)
         return ServiceContainer(
             authentication=authentication,
             authorization=authorization,
@@ -62,7 +71,10 @@ def create_service_container(database_path: str | Path) -> ServiceContainer:
             doctors=doctors,
             patients=patients,
             appointments=appointments,
+            assignments=assignments,
             emergency_cases=emergency_cases,
+            medical_records=medical_records,
+            audit=audit,
             _connection=connection,
         )
     except BaseException:

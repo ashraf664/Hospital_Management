@@ -521,12 +521,13 @@ class AuthenticationAuthorizationTests(unittest.TestCase):
                 int(audit_cursor.lastrowid),
             ),
         )
-        self.authorization.require_emergency_case_access(
-            doctor_session.session_token,
-            case.emergency_case_id,
-            clinical=True,
-            write=False,
-        )
+        with self.assertRaises(PermissionError):
+            self.authorization.require_emergency_case_access(
+                doctor_session.session_token,
+                case.emergency_case_id,
+                clinical=True,
+                write=False,
+            )
         with self.assertRaises(PermissionError):
             self.authorization.require_emergency_case_access(
                 doctor_session.session_token,

@@ -2,6 +2,8 @@
 
 import logging
 import sqlite3
+from datetime import datetime, time, timedelta
+from pathlib import Path
 
 import customtkinter as ctk
 
@@ -12,9 +14,11 @@ from services.authentication_service import (
     AuthenticationService,
 )
 from services.appointment_service import AppointmentService
+from services.assignment_service import AssignmentService
 from services.department_service import DepartmentService
 from services.doctor_service import DoctorService
 from services.emergency_case_service import EmergencyCaseService
+from services.medical_record_service import MedicalRecordService
 from services.patient_service import PatientService
 from services.session import AuthenticatedSession
 from services.user_administration_service import UserAdministrationService
@@ -25,11 +29,18 @@ from ui.screens.directories import (
     DoctorDirectoryScreen,
     PatientDirectoryScreen,
 )
+from ui.screens.assignments import AssignmentScreen
+from ui.screens.audit_log import AuditLogScreen
 from ui.screens.login import LoginScreen
 from ui.screens.owner_setup import OwnerSetupScreen
 from ui.screens.appointments import AppointmentScreen
 from ui.screens.emergency_intake import EmergencyIntakeScreen
+from ui.screens.medical_records import MedicalRecordScreen
 from ui.screens.user_management import UserManagementScreen
+from ui.screens.settings import SettingsScreen
+from ui.localization import LocalizationManager
+from ui.preferences import PreferencesStore
+from ui.theme import ThemeManager
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -49,18 +60,28 @@ class HospitalManagementApp(ctk.CTk):
         self.doctor_service: DoctorService = services.doctors
         self.patient_service: PatientService = services.patients
         self.appointment_service: AppointmentService = services.appointments
+        self.assignment_service: AssignmentService = services.assignments
         self.emergency_case_service: EmergencyCaseService = (
             services.emergency_cases
         )
+        self.medical_record_service: MedicalRecordService = (
+            services.medical_records
+        )
+        self.audit_service = services.audit
         self.session: AuthenticatedSession | None = None
         self.current_screen: ctk.CTkFrame | None = None
+        self.localization = LocalizationManager()
+        self.theme = ThemeManager("dark")
+        self.preferences = PreferencesStore(
+            Path(__file__).resolve().parent.parent / "data" / "ui_preferences.json"
+        )
 
-        ctk.set_appearance_mode("system")
+        ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
         self.title("Hospital Management System")
         self.geometry("1080x760")
         self.minsize(860, 620)
-        self.configure(fg_color=("gray96", "gray10"))
+        self.configure(fg_color="#0b1628")
         self.protocol("WM_DELETE_WINDOW", self._close)
         self._show_initial_screen()
 
@@ -76,6 +97,7 @@ class HospitalManagementApp(ctk.CTk):
                 self,
                 self._login,
                 message=message,
+                localization=self.localization,
             )
         )
 
@@ -84,6 +106,7 @@ class HospitalManagementApp(ctk.CTk):
             OwnerSetupScreen(
                 self,
                 self._create_first_owner,
+                localization=self.localization,
             )
         )
 
@@ -97,6 +120,99 @@ class HospitalManagementApp(ctk.CTk):
                 self.session,
                 self._logout,
                 self._open_feature,
+                self._show_settings,
+                self._toggle_language,
+                self._toggle_theme,
+                self.localization,
+                self.theme,
+                self._dashboard_stats,
+            )
+        )
+
+    def _save_ui_preferences(self) -> None:
+        if self.session is None:
+            return
+        self.preferences.save(
+            self.session.user_id,
+            language=self.localization.language,
+            appearance=self.theme.mode,
+        )
+
+    def _toggle_language(self) -> None:
+        language = "en" if self.localization.language == "ar" else "ar"
+        self.localization.set_language(language)
+        self._save_ui_preferences()
+        self._show_dashboard()
+
+    def _toggle_theme(self) -> None:
+        mode = "light" if self.theme.mode == "dark" else "dark"
+        self.theme.set_mode(mode)
+        self._save_ui_preferences()
+        self._show_dashboard()
+
+    def _dashboard_stats(self) -> dict[str, int | str | None]:
+        if self.session is None:
+            return {}
+        token = self.session.session_token
+        stats: dict[str, int | str | None] = {"connection": "connected"}
+        try:
+            stats["patients"] = self.patient_service.search(
+                token, limit=1, offset=0
+            ).total_count
+        except PermissionError:
+            stats["patients"] = None
+        except (PersistenceError, sqlite3.Error, ValueError):
+            stats["patients"] = "—"
+        try:
+            stats["doctors"] = self.doctor_service.search(
+                token, limit=1, offset=0, is_active=True
+            ).total_count
+        except PermissionError:
+            stats["doctors"] = None
+        except (PersistenceError, sqlite3.Error, ValueError):
+            stats["doctors"] = "—"
+        today = datetime.now().date()
+        start_from = datetime.combine(today, time.min).astimezone()
+        start_to = datetime.combine(
+            today + timedelta(days=1),
+            time.min,
+        ).astimezone()
+        try:
+            stats["appointments_today"] = self.appointment_service.search(
+                token,
+                start_from=start_from.isoformat(timespec="seconds"),
+                start_to=start_to.isoformat(timespec="seconds"),
+                limit=1,
+                offset=0,
+            ).total_count
+        except PermissionError:
+            stats["appointments_today"] = None
+        except (PersistenceError, sqlite3.Error, ValueError):
+            stats["appointments_today"] = "—"
+        try:
+            stats["open_emergencies"] = self.emergency_case_service.search_cases(
+                token,
+                status="Open",
+                limit=1,
+                offset=0,
+            ).total_count
+        except PermissionError:
+            stats["open_emergencies"] = None
+        except (PersistenceError, sqlite3.Error, ValueError):
+            stats["open_emergencies"] = "—"
+        return stats
+
+    def _show_settings(self) -> None:
+        if self.session is None:
+            return
+        self._replace_screen(
+            SettingsScreen(
+                self,
+                self.localization,
+                self.theme,
+                self.preferences,
+                self.session.user_id,
+                self._show_dashboard,
             )
         )
 
@@ -121,6 +237,18 @@ class HospitalManagementApp(ctk.CTk):
                 self.department_service,
                 self.doctor_service,
                 self._show_dashboard,
+            )
+        elif feature_key == "assignments":
+            if self.session.role is not UserRole.ADMIN:
+                return
+            screen = AssignmentScreen(
+                self,
+                self.session,
+                self.assignment_service,
+                self.doctor_service,
+                self.patient_service,
+                self._show_dashboard,
+                self.localization,
             )
         elif feature_key == "doctors":
             if self.session.role not in {
@@ -177,6 +305,28 @@ class HospitalManagementApp(ctk.CTk):
                 self.emergency_case_service,
                 self._show_dashboard,
             )
+        elif feature_key == "medical_records":
+            if self.session.role is not UserRole.DOCTOR:
+                return
+            screen = MedicalRecordScreen(
+                self,
+                self.session,
+                self.medical_record_service,
+                self.patient_service,
+                self.doctor_service,
+                self._show_dashboard,
+                self.localization,
+            )
+        elif feature_key == "audit":
+            if self.session.role not in {UserRole.OWNER, UserRole.ADMIN}:
+                return
+            screen = AuditLogScreen(
+                self,
+                self.session,
+                self.audit_service,
+                self._show_dashboard,
+                self.localization,
+            )
         else:
             return
         self._replace_screen(screen)
@@ -200,6 +350,9 @@ class HospitalManagementApp(ctk.CTk):
                 "Sign in is temporarily unavailable. Check the application log."
             )
         else:
+            saved = self.preferences.load(self.session.user_id)
+            self.theme.set_mode(saved.get("appearance", "dark"))
+            self.localization.set_language(saved.get("language", "en"))
             self._show_dashboard()
 
     def _create_first_owner(self, username: str, password: str) -> None:
@@ -250,9 +403,11 @@ class HospitalManagementApp(ctk.CTk):
             self._show_login(message)
 
     def _replace_screen(self, screen: ctk.CTkFrame) -> None:
-        if self.current_screen is not None:
-            self.current_screen.destroy()
+        previous = self.current_screen
         self.current_screen = screen
+        if previous is not None:
+            previous.destroy()
+        screen.pack(fill="both", expand=True)
 
     def _close(self) -> None:
         if self.session is not None:

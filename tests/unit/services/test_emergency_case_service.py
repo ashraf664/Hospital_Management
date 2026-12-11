@@ -117,7 +117,7 @@ class EmergencyCaseServiceTests(unittest.TestCase):
             (self.case.emergency_case_id,),
         ).fetchone()
         self.assertEqual(history["event_type"], "patient_linked")
-        self.assertEqual(history["version_no"], 1)
+        self.assertEqual(history["version_no"], 2)
         self.assertIsNone(history["previous_patient_id_snapshot"])
         self.assertEqual(history["patient_id_snapshot"], self.patient_id)
         self.assertEqual(history["previous_case_number_snapshot"], self.case.case_number)
@@ -244,7 +244,7 @@ class EmergencyCaseServiceTests(unittest.TestCase):
                 """,
                 (self.case.emergency_case_id,),
             ).fetchone()[0],
-            0,
+            1,
         )
         current_case = self.case_repository.find_by_id(
             self.case.emergency_case_id

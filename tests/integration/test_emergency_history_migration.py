@@ -1,6 +1,7 @@
 """Integration tests for the append-only emergency history migration."""
 
 from pathlib import Path
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -8,6 +9,10 @@ import unittest
 from database.connection_manager import ConnectionManager
 from database.database_initializer import DatabaseInitializer
 from database.transaction_manager import TransactionManager
+from repositories.emergency_case_repository import EmergencyCaseRepository
+from services.authorization_service import AuthorizationService
+from services.emergency_case_service import EmergencyCaseService
+from services.session import SessionRegistry
 
 
 _HISTORY_TABLES = (
@@ -28,7 +33,7 @@ class EmergencyHistoryMigrationTests(unittest.TestCase):
         self.empty_migrations = self.root / "empty-migrations"
         self.empty_migrations.mkdir()
         self._create_version_two_database(self.database_path, self.empty_migrations)
-        self.assertEqual(DatabaseInitializer(self.database_path).initialize(), 7)
+        self.assertEqual(DatabaseInitializer(self.database_path).initialize(), 9)
         self.addCleanup(self.temporary_directory.cleanup)
         self.connection = ConnectionManager(self.database_path).connect()
         self.addCleanup(self.connection.close)
@@ -50,9 +55,11 @@ class EmergencyHistoryMigrationTests(unittest.TestCase):
     def _create_version_two_database(
         database_path: Path,
         empty_migrations: Path,
+        schema_path: Path | None = None,
     ) -> None:
         self_initializer = DatabaseInitializer(
             database_path,
+            schema_path=schema_path,
             migrations_dir=empty_migrations,
         )
         if self_initializer.initialize() != 2:
@@ -478,6 +485,50 @@ class EmergencyHistoryMigrationTests(unittest.TestCase):
             [tuple(row) for row in case_rows],
         )
 
+    def test_migration_baseline_is_readable_and_service_preserves_order(self) -> None:
+        repository = EmergencyCaseRepository(self.connection)
+        baseline_history = repository.list_triage_history(1)
+
+        self.assertEqual(len(baseline_history), 1)
+        baseline = baseline_history[0]
+        self.assertEqual(baseline.sequence_no, 1)
+        self.assertEqual(baseline.record_origin, "migration_baseline")
+        self.assertEqual(baseline.new_triage_category, "Legacy triage value")
+        self.assertIsNone(baseline.change_reason)
+        self.assertIsNone(baseline.event_at)
+        self.assertIsNone(baseline.actor_user_id)
+        self.assertIsNone(baseline.audit_log_id)
+        self.assertIsNotNone(baseline.recorded_at)
+
+        sessions = SessionRegistry()
+        doctor_session = sessions.issue(
+            self.user_ids["synthetic-doctor"]
+        )
+        service = EmergencyCaseService(
+            self.connection,
+            AuthorizationService(self.connection, sessions),
+        )
+        service.update_triage(
+            1,
+            "RED",
+            doctor_session,
+            "Synthetic migrated-case triage",
+        )
+
+        history = service.get_triage_history(1, doctor_session)
+        self.assertIsNotNone(history)
+        self.assertEqual(
+            [item.sequence_no for item in history],
+            [1, 2],
+        )
+        self.assertEqual(history[0].record_origin, "migration_baseline")
+        self.assertEqual(history[1].record_origin, "application_event")
+        self.assertEqual(history[1].new_triage_category, "RED")
+        self.assertEqual(
+            history[1].change_reason,
+            "Synthetic migrated-case triage",
+        )
+
     def test_migration_0007_preserves_existing_version_six_history(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -518,7 +569,7 @@ class EmergencyHistoryMigrationTests(unittest.TestCase):
                     for table_name in _HISTORY_TABLES
                 }
 
-            self.assertEqual(DatabaseInitializer(database_path).initialize(), 7)
+            self.assertEqual(DatabaseInitializer(database_path).initialize(), 9)
             with ConnectionManager(database_path).connection() as connection:
                 history_after = {
                     table_name: [
@@ -1596,6 +1647,400 @@ class EmergencyHistoryMigrationTests(unittest.TestCase):
             self.assertEqual(
                 connection.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0],
                 0,
+            )
+
+    def test_fresh_schema_enforces_approved_status_values(self) -> None:
+        database_path = self.root / "fresh-status.db"
+        self.assertEqual(DatabaseInitializer(database_path).initialize(), 9)
+
+        with ConnectionManager(database_path).connection() as connection:
+            user_cursor = connection.execute(
+                """
+                INSERT INTO users (username, password_hash, role)
+                VALUES ('fresh-status-user', 'test-hash', 'Receptionist')
+                """
+            )
+            user_id = int(user_cursor.lastrowid)
+
+            connection.execute(
+                """
+                INSERT INTO emergency_cases (
+                    case_number, intake_user_id, status, arrival_at
+                )
+                VALUES ('FRESH-STATUS-1', ?, 'Open',
+                        '2026-01-01T10:00:00Z')
+                """,
+                (user_id,),
+            )
+            for index, status in enumerate(("In Treatment", "Closed"), start=2):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    connection.execute(
+                        """
+                        INSERT INTO emergency_cases (
+                            case_number, intake_user_id, status, arrival_at
+                        )
+                        VALUES (?, ?, ?, '2026-01-01T10:00:00Z')
+                        """,
+                        (f"FRESH-STATUS-{index}", user_id, status),
+                    )
+
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(
+                    """
+                    INSERT INTO emergency_cases (
+                        case_number, intake_user_id, status, arrival_at
+                    )
+                    VALUES ('FRESH-INVALID', ?, 'Invalid', '2026-01-01T10:00:00Z')
+                    """,
+                    (user_id,),
+                )
+
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(
+                    """
+                    UPDATE emergency_cases
+                    SET status = 'Invalid'
+                    WHERE case_number = 'FRESH-STATUS-1'
+                    """
+                )
+
+            self.assertEqual(
+                connection.execute("PRAGMA integrity_check").fetchone()[0],
+                "ok",
+            )
+            case_id = connection.execute(
+                """
+                SELECT emergency_case_id FROM emergency_cases
+                WHERE case_number = 'FRESH-STATUS-1'
+                """
+            ).fetchone()[0]
+            self.assertEqual(
+                connection.execute(
+                    """
+                    SELECT COUNT(*) FROM emergency_status_history
+                    WHERE emergency_case_id = ?
+                      AND transition_type = 'case_created'
+                    """,
+                    (case_id,),
+                ).fetchone()[0],
+                1,
+            )
+            self.assertEqual(
+                connection.execute(
+                    """
+                    SELECT COUNT(*) FROM emergency_intake_history
+                    WHERE emergency_case_id = ?
+                      AND event_type = 'case_created'
+                    """,
+                    (case_id,),
+                ).fetchone()[0],
+                1,
+            )
+            self.assertEqual(
+                connection.execute(
+                    """
+                    SELECT COUNT(*) FROM audit_logs
+                    WHERE action = 'emergency_case_created'
+                      AND entity_id = ?
+                    """,
+                    (str(case_id),),
+                ).fetchone()[0],
+                1,
+            )
+            inactive_cursor = connection.execute(
+                """
+                INSERT INTO users (username, password_hash, role, is_active)
+                VALUES ('inactive-status-user', 'test-hash', 'Receptionist', 0)
+                """
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(
+                    """
+                    INSERT INTO emergency_cases (
+                        case_number, intake_user_id, status, arrival_at
+                    )
+                    VALUES ('FRESH-INACTIVE', ?, 'Open',
+                            '2026-01-01T10:00:00Z')
+                    """,
+                    (inactive_cursor.lastrowid,),
+                )
+
+    def test_invalid_legacy_status_fails_migration_without_partial_objects(
+        self,
+    ) -> None:
+        database_path = self.root / "invalid-status-legacy.db"
+        empty_migrations = self.root / "invalid-status-empty-migrations"
+        empty_migrations.mkdir()
+        legacy_schema_path = self.root / "legacy-schema.sql"
+        legacy_schema_path.write_text(
+            (
+                Path(__file__).resolve().parents[2]
+                / "database"
+                / "schema.sql"
+            )
+            .read_text(encoding="utf-8")
+            .replace(
+                "CHECK (status IN ('Open', 'In Treatment', 'Closed'))",
+                "CHECK (length(trim(status)) > 0)",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        self._create_version_two_database(
+            database_path,
+            empty_migrations,
+            legacy_schema_path,
+        )
+
+        with ConnectionManager(database_path).connection() as connection:
+            connection.execute(
+                """
+                UPDATE emergency_cases
+                SET status = 'Legacy Invalid'
+                WHERE emergency_case_id = 1
+                """
+            )
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            DatabaseInitializer(database_path).initialize()
+
+        with ConnectionManager(database_path).connection() as connection:
+            self.assertEqual(
+                connection.execute("PRAGMA user_version").fetchone()[0],
+                2,
+            )
+            self.assertEqual(
+                connection.execute(
+                    """
+                    SELECT status FROM emergency_cases
+                    WHERE emergency_case_id = 1
+                    """
+                ).fetchone()["status"],
+                "Legacy Invalid",
+            )
+            self.assertIsNone(
+                connection.execute(
+                    """
+                    SELECT name FROM sqlite_master
+                    WHERE type = 'trigger'
+                      AND name LIKE 'emergency_%status_value_guard'
+                    """
+                ).fetchone()
+            )
+
+    def test_status_history_value_guards_reject_invalid_values(self) -> None:
+        case_id = 1
+        doctor_user_id = self.user_ids["synthetic-doctor"]
+
+        def insert_audit(action: str) -> int:
+            cursor = self.connection.execute(
+                """
+                INSERT INTO audit_logs (
+                    user_id, actor_type, action, entity_type, entity_id
+                )
+                VALUES (?, 'user', ?, 'emergency_status', ?)
+                """,
+                (doctor_user_id, action, str(case_id)),
+            )
+            return int(cursor.lastrowid)
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.connection.execute(
+                """
+                INSERT INTO emergency_status_history (
+                    emergency_case_id, sequence_no, previous_status, new_status,
+                    transition_type, record_origin, event_at, actor_user_id,
+                    audit_log_id
+                )
+                VALUES (?, 2, 'In Treatment', 'Invalid', 'status_changed',
+                        'application_event', '2026-01-01T10:01:00Z', ?, ?)
+                """,
+                (case_id, doctor_user_id, insert_audit("invalid-new-status")),
+            )
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.connection.execute(
+                """
+                INSERT INTO emergency_status_history (
+                    emergency_case_id, sequence_no, previous_status, new_status,
+                    transition_type, record_origin, event_at, actor_user_id,
+                    audit_log_id
+                )
+                VALUES (?, 2, 'Invalid', 'Open', 'status_changed',
+                        'application_event', '2026-01-01T10:01:00Z', ?, ?)
+                """,
+                (case_id, doctor_user_id, insert_audit("invalid-previous-status")),
+            )
+
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT status FROM emergency_cases WHERE emergency_case_id = ?",
+                (case_id,),
+            ).fetchone()["status"],
+            "In Treatment",
+        )
+
+    def test_upgraded_database_direct_creation_uses_creation_integrity_trigger(
+        self,
+    ) -> None:
+        intake_user_id = self.user_ids["synthetic-receptionist"]
+        self.connection.execute(
+            """
+            INSERT INTO emergency_cases (
+                case_number, intake_user_id, status, arrival_at
+            )
+            VALUES ('UPGRADED-DIRECT-OPEN', ?, 'Open',
+                    '2026-03-01T10:00:00Z')
+            """,
+            (intake_user_id,),
+        )
+        case_id = self.connection.execute(
+            """
+            SELECT emergency_case_id FROM emergency_cases
+            WHERE case_number = 'UPGRADED-DIRECT-OPEN'
+            """
+        ).fetchone()[0]
+        self.assertEqual(
+            self.connection.execute(
+                """
+                SELECT COUNT(*) FROM emergency_status_history
+                WHERE emergency_case_id = ?
+                  AND transition_type = 'case_created'
+                """,
+                (case_id,),
+            ).fetchone()[0],
+            1,
+        )
+        for status in ("In Treatment", "Closed"):
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.connection.execute(
+                    """
+                    INSERT INTO emergency_cases (
+                        case_number, intake_user_id, status, arrival_at
+                    )
+                    VALUES (?, ?, ?, '2026-03-01T10:00:00Z')
+                    """,
+                    (f"UPGRADED-DIRECT-{status}", intake_user_id, status),
+                )
+
+    def test_migration_0009_preserves_existing_baseline_records(self) -> None:
+        database_path = self.root / "baseline-preservation.db"
+        empty_migrations = self.root / "baseline-empty-migrations"
+        empty_migrations.mkdir()
+        self._create_version_two_database(database_path, empty_migrations)
+        migrations_directory = self.root / "migrations-through-0008"
+        migrations_directory.mkdir()
+        source_directory = (
+            Path(__file__).resolve().parents[2] / "database" / "migrations"
+        )
+        for migration_path in source_directory.glob("000[3-8]_*.sql"):
+            shutil.copy(migration_path, migrations_directory / migration_path.name)
+        self.assertEqual(
+            DatabaseInitializer(
+                database_path,
+                migrations_dir=migrations_directory,
+            ).initialize(),
+            8,
+        )
+
+        with ConnectionManager(database_path).connection() as connection:
+            baseline_before = {}
+            for table_name in _HISTORY_TABLES:
+                baseline_before[table_name] = connection.execute(
+                    f"""
+                    SELECT * FROM {table_name}
+                    WHERE record_origin = 'migration_baseline'
+                    ORDER BY rowid
+                    """
+                ).fetchall()
+
+        self.assertEqual(DatabaseInitializer(database_path).initialize(), 9)
+
+        with ConnectionManager(database_path).connection() as connection:
+            for table_name, expected_rows in baseline_before.items():
+                self.assertEqual(
+                    connection.execute(
+                        f"""
+                        SELECT * FROM {table_name}
+                        WHERE record_origin = 'migration_baseline'
+                        ORDER BY rowid
+                        """
+                    ).fetchall(),
+                    expected_rows,
+                )
+
+    def test_migration_0009_rejects_case_missing_initial_history_safely(
+        self,
+    ) -> None:
+        database_path = self.root / "missing-initial-history.db"
+        empty_migrations = self.root / "missing-history-empty-migrations"
+        empty_migrations.mkdir()
+        self._create_version_two_database(database_path, empty_migrations)
+        migrations_directory = self.root / "migrations-through-0008-missing"
+        migrations_directory.mkdir()
+        source_directory = (
+            Path(__file__).resolve().parents[2] / "database" / "migrations"
+        )
+        for migration_path in source_directory.glob("000[3-8]_*.sql"):
+            shutil.copy(migration_path, migrations_directory / migration_path.name)
+        self.assertEqual(
+            DatabaseInitializer(
+                database_path,
+                migrations_dir=migrations_directory,
+            ).initialize(),
+            8,
+        )
+
+        with ConnectionManager(database_path).connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO emergency_cases (
+                    case_number, intake_user_id, status, arrival_at
+                )
+                VALUES ('MISSING-HISTORY', ?, 'Open',
+                        '2026-03-01T10:00:00Z')
+                """,
+                (
+                    connection.execute(
+                        """
+                        SELECT user_id FROM users
+                        WHERE username = 'synthetic-receptionist'
+                        """
+                    ).fetchone()[0],
+                ),
+            )
+            missing_case_id = connection.execute(
+                """
+                SELECT emergency_case_id FROM emergency_cases
+                WHERE case_number = 'MISSING-HISTORY'
+                """
+            ).fetchone()[0]
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            DatabaseInitializer(database_path).initialize()
+
+        with ConnectionManager(database_path).connection() as connection:
+            self.assertEqual(
+                connection.execute("PRAGMA user_version").fetchone()[0],
+                8,
+            )
+            self.assertIsNotNone(
+                connection.execute(
+                    """
+                    SELECT emergency_case_id FROM emergency_cases
+                    WHERE emergency_case_id = ?
+                    """,
+                    (missing_case_id,),
+                ).fetchone()
+            )
+            self.assertIsNone(
+                connection.execute(
+                    """
+                    SELECT name FROM sqlite_master
+                    WHERE type = 'trigger'
+                      AND name = 'emergency_case_creation_history'
+                    """
+                ).fetchone()
             )
 
 
